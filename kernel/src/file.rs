@@ -180,6 +180,9 @@ impl File {
         let mut meta = FILE_TABLE.meta.lock();
 
         for (i, meta) in meta.iter_mut().enumerate() {
+            // FAULT: open(open), open(create)
+            // FileMeta
+            // 空きFileを探索する際にエラーが発生
             if meta.ref_count == 0 {
                 let new_inner = Arc::new(SleepLock::new(FileInner::default(), "file"));
 
@@ -214,6 +217,10 @@ impl File {
         let meta = &mut meta_guard[self.id];
 
         assert!(meta.ref_count >= 1, "fileclose");
+
+        // FAULT: close
+        // FileMeta
+        // 対象Fileの参照数を減少させる際にエラーが発生
 
         meta.ref_count -= 1;
         if meta.ref_count > 0 {

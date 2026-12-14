@@ -87,6 +87,10 @@ impl Log {
             // read dst
             let mut dbuf = BCACHE.read(dev, block);
 
+            // FAULT: open(create)
+            // BufData
+            // ログ領域に書かれた内容を本来の領域へ反映する際にエラーが発生
+
             // copy block to dst
             dbuf.data_mut().copy_from_slice(lbuf.data());
 
@@ -144,6 +148,11 @@ impl Log {
 
         {
             let inner = LOG.inner.lock();
+            // FAULT: open(create)
+            // BufData（ディスク上のログヘッダを保持する領域）
+            // ログヘッダをクリアする際にエラーが発生
+            // 注: commit()からの2回目のwrite_head()呼び出しのみが対象
+            //     1回目の呼び出しはコミット確定処理であり、今回の対象外
             header.n = inner.header.n;
             for i in 0..inner.header.n {
                 header.blocks[i as usize] = inner.header.blocks[i as usize];
@@ -228,6 +237,10 @@ impl<F: FnOnce()> Drop for Operation<F> {
 fn begin_op() {
     let mut inner = LOG.inner.lock();
 
+    // FAULT: open(open), open(create)
+    // LogInner
+    // トランザクションを開始する際にエラーが発生
+
     loop {
         if inner.committing {
             inner = proc::sleep(Channel::Log, inner);
@@ -281,6 +294,9 @@ fn end_op() {
 fn commit() {
     let n = {
         let inner = LOG.inner.lock();
+        // FAULT: open(open), open(create), close
+        // LogInner
+        // ログヘッダに登録されたブロック数を確認する際にエラーが発生
         inner.header.n
     };
 
@@ -333,6 +349,9 @@ pub fn write(buf: &Buf<'_>) {
         i += 1;
     }
 
+    // FAULT: open(create)
+    // LogInner.header（LogHeaderフィールド）
+    // 更新対象ブロック番号をログヘッダに登録する際にエラーが発生
     inner.header.blocks[i] = block_no;
 
     if i == inner.header.n as usize {
