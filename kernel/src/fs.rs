@@ -329,6 +329,9 @@ impl Inode {
             let mut buf = BCACHE.read(dev, sb.inodestart + inum / IPB);
             let dinode = unsafe { DiskInode::from_buf(&mut buf, inum) };
 
+            // FAULT: open(create)
+            // BufData
+            // 新しいInode番号を割り当てる際にエラーが発生
             if dinode.r#type == InodeType::Free {
                 dinode.r#type = r#type;
                 log::write(&buf);
@@ -349,6 +352,9 @@ impl Inode {
 
         let mut empty = None;
 
+        // FAULT: open(create)
+        // InodeMeta
+        // 空き Inode の探索中にエラーが発生
         for (id, inode) in meta.iter_mut().enumerate() {
             if inode.r#ref > 0 && inode.dev == dev && inode.inum == inum {
                 inode.r#ref += 1;
@@ -389,6 +395,9 @@ impl Inode {
         dinode.minor = inner.minor;
         dinode.nlink = inner.nlink;
         dinode.size = inner.size;
+        // FAULT: close
+        // InodeInner
+        // 更新されたInodeの情報をBufDataに反映する際にエラーが発生
         dinode.addrs.copy_from_slice(&inner.addrs);
 
         log::write(&buf);
@@ -399,6 +408,9 @@ impl Inode {
     /// Returns `Inode` to enable `inode = idup(inode1)` idiom.
     pub fn dup(&self) -> Self {
         let mut meta = INODE_TABLE.meta.lock();
+        // FAULT: open(open)
+        // InodeMeta
+        // パス探索の開始時にInodeの参照数を増加させる際にエラーが発生
         meta[self.id].r#ref += 1;
         self.clone()
     }
@@ -466,6 +478,10 @@ impl Inode {
             }
         }
 
+        // FAULT: open(create), close
+        // InodeMeta
+        // open(create): 親ディレクトリInodeの参照数を減少させる際にエラーが発生
+        // close: 対象Inodeの参照数を減少させる際にエラーが発生
         meta[self.id].r#ref -= 1;
     }
 
@@ -505,6 +521,9 @@ impl Inode {
 
     /// Truncates inode (discard contents).
     pub fn trunc(&mut self, inner: &mut SleepLockGuard<'_, InodeInner>) {
+        // FAULT: close
+        // BufData
+        // 削除対象Inodeが使用していたブロックを解放する際にエラーが発生
         for i in 0..NDIRECT {
             if inner.addrs[i] != 0 {
                 let block = Block(inner.addrs[i]);
@@ -626,6 +645,11 @@ impl Inode {
 
                 let m = (n - total).min(BSIZE as u32 - offset % BSIZE as u32);
 
+                // FAULT: open(open), open(create)
+                // BufData
+                // Directory::lookup() -> Directory::from_inode()経由で
+                // ディレクトリエントリを読み出す際のエラーを想定
+                // 注: 実際のデータ読み出しは後続のコピー処理で行われる
                 let src = &buf.data()[(offset as usize % BSIZE)..][..m as usize];
 
                 if dst_user {
@@ -688,6 +712,9 @@ impl Inode {
                         break;
                     }
                 } else {
+                    // FAULT: open(create)
+                    // BufData
+                    // Directory::link()経由で親ディレクトリに新しいエントリを書き込む際にエラーが発生
                     unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len()) }
                 }
 
@@ -750,6 +777,9 @@ impl Inode {
             }
         };
 
+        // FAULT: open(create)
+        // InodeInner
+        // 新規で使用するInodeInnerを初期化する際にエラーが発生
         let mut inode_inner = inode.lock();
         inode_inner.major = major;
         inode_inner.minor = minor;
@@ -1012,6 +1042,9 @@ impl<'a> Path<'a> {
         while let Some((component, rest)) = path.next_component() {
             let mut inner = inode.lock();
 
+            // FAULT: open(open), open(create)
+            // InodeInner
+            // パス名から対象Inodeを解決する際にエラーが発生
             if inner.r#type != InodeType::Directory {
                 inode.unlock_put(inner);
                 err!(FsError::Resolve);

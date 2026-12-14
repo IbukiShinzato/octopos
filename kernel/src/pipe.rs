@@ -94,6 +94,9 @@ impl Pipe {
     pub fn close(&self, writeable: bool) {
         let mut inner = self.inner.lock();
 
+        // FAULT: close
+        // PipeInner
+        // 対象Pipeの読み出し端または書き込み端を閉じる際にエラーが発生
         if writeable {
             inner.write_open = false;
             proc::wakeup(Channel::PipeRead(self.pipe_id()));

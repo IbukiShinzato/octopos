@@ -228,6 +228,10 @@ pub fn sys_open(args: &SyscallArgs) -> Result<usize, SysError> {
 
         inode_inner = inode.lock();
 
+        // FAULT: open(open)
+        // InodeInner
+        // 対象Inodeの種別を確認し、オープン可否を判定する際にエラーが発生
+
         // if it is a directory, cannot open with write mode
         if inode_inner.r#type == InodeType::Directory && o_mode != OpenFlag::READ_ONLY {
             inode.unlock_put(inode_inner);
