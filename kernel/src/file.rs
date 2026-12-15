@@ -1,6 +1,7 @@
 use core::slice;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use crate::console::Console;
@@ -49,31 +50,6 @@ impl Default for FileInner {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum RecoveryType {
-    None,
-    Inode { dev: u32, inum: u32 },
-    Device { dev: u32, inum: u32, major: u16 },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct RLog {
-    pub readable: bool,
-    pub writeable: bool,
-    pub r#type: RecoveryType,
-    pub offset: u32,
-}
-
-impl RLog {
-    pub const fn new() -> Self {
-        Self {
-            readable: false,
-            writeable: false,
-            r#type: RecoveryType::None,
-            offset: 0,
-        }
-    }
-}
 pub static FILE_TABLE: FileTable = FileTable::new();
 pub static R_LOG_TABLE: RLogTable = RLogTable::new();
 
@@ -84,14 +60,32 @@ const ENABLE_WRITE_UE: bool = false;
 
 #[derive(Debug)]
 pub struct RLogTable {
-    pub entries: SpinLock<[RLog; NFILE]>,
+    pub file_meta: SpinLock<[FileMeta; NFILE]>,
+    pub file_inner: [SleepLock<FileInner>; NFILE],
 }
 
 impl RLogTable {
     const fn new() -> Self {
-        let entries = SpinLock::new([const { RLog::new() }; NFILE], "R-Log-table");
+        let file_meta = SpinLock::new(
+            [const { FileMeta { ref_count: 0 } }; NFILE],
+            "rlog-file-meta",
+        );
+        let file_inner = [const {
+            SleepLock::new(
+                FileInner {
+                    readable: false,
+                    writeable: false,
+                    r#type: FileType::None,
+                    offset: 0,
+                },
+                "rlog-file-inner",
+            )
+        }; NFILE];
 
-        Self { entries }
+        Self {
+            file_meta,
+            file_inner,
+        }
     }
 }
 
@@ -99,14 +93,14 @@ impl RLogTable {
 #[derive(Debug)]
 pub struct FileTable {
     /// Protects allocation and reference counts
-    pub meta: SpinLock<[FileMeta; NFILE]>,
+    pub meta: SpinLock<[Option<Box<FileMeta>>; NFILE]>,
     /// Protects references to heap-allocated per-file states.
     pub inner: SpinLock<[Option<Arc<SleepLock<FileInner>>>; NFILE]>,
 }
 
 impl FileTable {
     const fn new() -> Self {
-        let meta = SpinLock::new([const { FileMeta { ref_count: 0 } }; NFILE], "filetable");
+        let meta = SpinLock::new([const { None }; NFILE], "filetable");
         let inner = SpinLock::new([const { None }; NFILE], "file-inner-table");
 
         Self { meta, inner }
@@ -129,19 +123,31 @@ impl FileTable {
     }
 
     pub fn replace_file_inner(&self, id: usize) -> Result<Arc<SleepLock<FileInner>>, SysError> {
-        let r_log = R_LOG_TABLE.entries.lock()[id];
-        let (readable, writeable, r#type, offset) =
-            (r_log.readable, r_log.writeable, r_log.r#type, r_log.offset);
+        assert!(id < NFILE);
+
+        let (readable, writeable, r#type, offset) = {
+            let r_log = R_LOG_TABLE.file_inner[id].lock();
+
+            (
+                r_log.readable,
+                r_log.writeable,
+                r_log.r#type.clone(),
+                r_log.offset,
+            )
+        };
 
         let restored_type = match r#type {
-            RecoveryType::None => {
-                return Err(SysError::IoError);
-            }
-            RecoveryType::Inode { dev, inum } => {
+            FileType::None => FileType::None,
+            FileType::Pipe { pipe } => FileType::Pipe { pipe },
+            FileType::Inode { inode } => {
+                let dev = inode.dev;
+                let inum = inode.inum;
                 let inode = Inode::recovery_inode_get(dev, inum).ok_or(SysError::IoError)?;
                 FileType::Inode { inode }
             }
-            RecoveryType::Device { dev, inum, major } => {
+            FileType::Device { inode, major } => {
+                let dev = inode.dev;
+                let inum = inode.inum;
                 let inode = Inode::recovery_inode_get(dev, inum).ok_or(SysError::IoError)?;
                 FileType::Device { inode, major }
             }
@@ -183,7 +189,7 @@ impl File {
             // FAULT: open(open), open(create)
             // FileMeta
             // 空きFileを探索する際にエラーが発生
-            if meta.ref_count == 0 {
+            if meta.is_none() {
                 let new_inner = Arc::new(SleepLock::new(FileInner::default(), "file"));
 
                 {
@@ -191,7 +197,10 @@ impl File {
                     inner_table[i] = Some(new_inner);
                 };
 
-                meta.ref_count = 1;
+                *meta = Some(Box::new(FileMeta { ref_count: 1 }));
+
+                // R-Log update
+                R_LOG_TABLE.file_meta.lock()[i].ref_count = 1;
 
                 return Ok(Self { id: i });
             }
@@ -202,19 +211,28 @@ impl File {
 
     /// Incremets the reference count for the file.
     pub fn dup(&mut self) -> Self {
-        let meta = &mut FILE_TABLE.meta.lock()[self.id];
+        let mut meta_table = FILE_TABLE.meta.lock();
+
+        let meta = meta_table[self.id]
+            .as_deref_mut()
+            .expect("filedup: FileMeta is None");
 
         assert!(meta.ref_count >= 1, "filedup");
 
         meta.ref_count += 1;
+
+        // R-Log update
+        R_LOG_TABLE.file_meta.lock()[self.id].ref_count = meta.ref_count;
 
         self.clone()
     }
 
     /// Decrements the reference count and closes the file if it reaches 0.
     pub fn close(&mut self) {
-        let mut meta_guard = FILE_TABLE.meta.lock();
-        let meta = &mut meta_guard[self.id];
+        let mut meta_table = FILE_TABLE.meta.lock();
+        let meta = meta_table[self.id]
+            .as_deref_mut()
+            .expect("fileclose: FileMeta is None");
 
         assert!(meta.ref_count >= 1, "fileclose");
 
@@ -223,6 +241,10 @@ impl File {
         // 対象Fileの参照数を減少させる際にエラーが発生
 
         meta.ref_count -= 1;
+
+        // R-Log update
+        R_LOG_TABLE.file_meta.lock()[self.id].ref_count = meta.ref_count;
+
         if meta.ref_count > 0 {
             return;
         }
@@ -238,12 +260,14 @@ impl File {
 
             drop(inner);
 
+            // r-log update
             {
-                let mut r_logs = R_LOG_TABLE.entries.lock();
-                r_logs[self.id] = RLog::new();
+                let mut r_log = R_LOG_TABLE.file_inner[self.id].lock();
+                *r_log = FileInner::default();
             }
+            meta_table[self.id] = None;
 
-            drop(meta_guard);
+            drop(meta_table);
             copy
         }; // Release locks before closing Pipe or putting Inode.
 
@@ -314,8 +338,8 @@ impl File {
                     file_inner.offset += read;
 
                     {
-                        let mut r_logs = R_LOG_TABLE.entries.lock();
-                        r_logs[self.id].offset = file_inner.offset;
+                        let r_logs = &R_LOG_TABLE.file_inner;
+                        r_logs[self.id].lock().offset = file_inner.offset;
                     }
                 }
 
@@ -381,8 +405,8 @@ impl File {
                             file_inner.offset += w;
 
                             {
-                                let mut r_logs = R_LOG_TABLE.entries.lock();
-                                r_logs[self.id].offset = file_inner.offset;
+                                let r_logs = &R_LOG_TABLE.file_inner;
+                                r_logs[self.id].lock().offset = file_inner.offset;
                             }
 
                             i += w as usize;
