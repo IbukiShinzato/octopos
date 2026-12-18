@@ -122,6 +122,25 @@ impl FileTable {
         inner_table[id].take().expect("FileInner is not allocated")
     }
 
+    pub fn replace_file_meta(
+        &self,
+        slot: &mut Option<Box<FileMeta>>,
+        id: usize,
+    ) -> Option<Box<FileMeta>> {
+        assert!(id < NFILE);
+        assert!(slot.is_some());
+
+        let current = slot.as_mut()?;
+
+        let ref_count = R_LOG_TABLE.file_meta.lock()[id].ref_count;
+
+        let new_meta = Box::new(FileMeta { ref_count });
+
+        let old_meta = core::mem::replace(current, new_meta);
+
+        Some(old_meta)
+    }
+
     pub fn replace_file_inner(&self, id: usize) -> Result<Arc<SleepLock<FileInner>>, SysError> {
         assert!(id < NFILE);
 
@@ -183,13 +202,35 @@ pub struct File {
 impl File {
     /// Allocates a file structure.
     pub fn alloc() -> Result<Self, FsError> {
-        let mut meta = FILE_TABLE.meta.lock();
+        let mut meta_table = FILE_TABLE.meta.lock();
 
-        for (i, meta) in meta.iter_mut().enumerate() {
+        for (i, meta) in meta_table.iter_mut().enumerate() {
             // FAULT: open(open), open(create)
             // FileMeta
             // 空きFileを探索する際にエラーが発生
-            if meta.is_none() {
+
+            if meta.is_some() {
+                let before = meta.as_mut().expect("alloc: file meta is none");
+                println!("DEBUG: Before: {:p}", Box::as_ptr(before));
+
+                let old_meta = FILE_TABLE
+                    .replace_file_meta(meta, i)
+                    .expect("FileMeta recovery failed");
+
+                core::mem::forget(old_meta);
+            }
+
+            if meta.is_some() {
+                let after = meta.as_mut().expect("alloc: file meta is none");
+                println!("DEBUG: After : {:p}", Box::as_ptr(after));
+            }
+
+            let is_free = match meta.as_deref() {
+                None => true,
+                Some(file_meta) => file_meta.ref_count == 0,
+            };
+
+            if is_free {
                 let new_inner = Arc::new(SleepLock::new(FileInner::default(), "file"));
 
                 {
@@ -197,7 +238,22 @@ impl File {
                     inner_table[i] = Some(new_inner);
                 };
 
-                *meta = Some(Box::new(FileMeta { ref_count: 1 }));
+                match meta {
+                    Some(file_meta) => {
+                        file_meta.ref_count = 1;
+                    }
+                    None => {
+                        *meta = Some(Box::new(FileMeta { ref_count: 1 }));
+                    }
+                }
+
+                // 実際にテーブルが保持しているFileMetaのアドレス
+                if let Some(file_meta) = meta.as_deref() {
+                    println!(
+                        "slot[{}]: table_slot={:p}, FileMeta={:p}",
+                        i, meta as *const Option<Box<FileMeta>>, file_meta
+                    );
+                }
 
                 // R-Log update
                 R_LOG_TABLE.file_meta.lock()[i].ref_count = 1;
@@ -265,7 +321,6 @@ impl File {
                 let mut r_log = R_LOG_TABLE.file_inner[self.id].lock();
                 *r_log = FileInner::default();
             }
-            meta_table[self.id] = None;
 
             drop(meta_table);
             copy
